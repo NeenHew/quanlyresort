@@ -1,0 +1,34 @@
+# Render Blueprint — đặt tại root repo
+# Docs: https://render.com/docs/blueprint-spec
+services:
+  - type: web
+    name: quanlyresort-api
+    runtime: docker
+    dockerfilePath: ./QuanLyResort/Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/health
+    envVars:
+      - key: ASPNETCORE_ENVIRONMENT
+        value: Production
+      - key: ConnectionStrings__DefaultConnection
+        value: Data Source=resort.db
+      - key: JwtSettings__SecretKey
+        generateValue: true
+      - key: JwtSettings__Issuer
+        value: ResortManagementAPI
+      - key: JwtSettings__Audience
+        value: ResortManagementClient
+      - key: JwtSettings__ExpirationHours
+        value: 24
+      - key: VietQR__BankCode
+        value: VCB
+      - key: VietQR__BankAccountNumber
+        value: "1035156080"
+      - key: VietQR__BankAccountName
+        value: Lê Hoàng Ninh
+      - key: SePay__BankCode
+        value: VCB
+      - key: SePay__BankAccountNumber
+        value: "1035156080"
+      - key: SePay__BankAccountName
+        value: Lê Hoàng Ninh
