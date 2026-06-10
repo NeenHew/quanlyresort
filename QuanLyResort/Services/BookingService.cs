@@ -529,8 +529,9 @@ public class BookingService : IBookingService
             return false;
         }
 
-        // Chỉ cho phép thanh toán nếu booking đang ở trạng thái Pending hoặc Confirmed
-        if (booking.Status != "Pending" && booking.Status != "Confirmed")
+        // Cho phép thanh toán QR khi booking chưa Paid (trước check-in)
+        var payableStatuses = new[] { "Pending", "Confirmed", "Assigned" };
+        if (!payableStatuses.Contains(booking.Status))
         {
             _logger.LogWarning($"[ProcessOnlinePaymentAsync] ⚠️ Booking {bookingId} status is '{booking.Status}', cannot process payment");
             return false;

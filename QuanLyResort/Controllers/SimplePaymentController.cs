@@ -1,4 +1,6 @@
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.SignalR;
+using QuanLyResort.Hubs;
 using QuanLyResort.Services;
 using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.Authorization;
@@ -23,6 +25,7 @@ public class SimplePaymentController : ControllerBase
     private readonly ILogger<SimplePaymentController> _logger;
     private readonly ResortDbContext _context;
     private readonly IConfiguration _configuration;
+    private readonly IHubContext<PaymentHub> _hubContext;
 
     public SimplePaymentController(
         IBookingService bookingService,
@@ -31,7 +34,8 @@ public class SimplePaymentController : ControllerBase
         VietQRService? vietQRService,
         ILogger<SimplePaymentController> logger,
         ResortDbContext context,
-        IConfiguration configuration)
+        IConfiguration configuration,
+        IHubContext<PaymentHub> hubContext)
     {
         _bookingService = bookingService;
         _payOsService = payOsService;
@@ -40,6 +44,7 @@ public class SimplePaymentController : ControllerBase
         _logger = logger;
         _context = context;
         _configuration = configuration;
+        _hubContext = hubContext;
     }
 
     /// <summary>
@@ -94,6 +99,7 @@ public class SimplePaymentController : ControllerBase
             decimal amount = 0;
             string? transactionId = null;
             long? orderCode = null;
+            SimpleWebhookRequest? simpleRequest = null;
             
             // Try PayOs format first
             PayOsWebhookRequest? payOsRequest = null;
@@ -186,7 +192,6 @@ public class SimplePaymentController : ControllerBase
             {
                 // Try Simple format
                 _logger.LogInformation("[WEBHOOK] 🔍 [WEBHOOK-{WebhookId}] PayOs format not detected, trying Simple format...", webhookId);
-                SimpleWebhookRequest? simpleRequest = null;
                 try
                 {
                     var jsonOptions = new System.Text.Json.JsonSerializerOptions
@@ -334,6 +339,28 @@ public class SimplePaymentController : ControllerBase
             {
                 _logger.LogWarning("[WEBHOOK] ⚠️ [WEBHOOK-{WebhookId}] Content is NULL or EMPTY, cannot extract ID from content", webhookId);
             }
+
+            // SePay đôi khi gửi BOOKING{id} trong description (SMS đầy đủ) thay vì content
+            if (!bookingId.HasValue && !restaurantOrderId.HasValue && simpleRequest != null)
+            {
+                var smsText = simpleRequest.Description;
+                if (!string.IsNullOrWhiteSpace(smsText))
+                {
+                    bookingId = ExtractBookingId(smsText);
+                    if (bookingId.HasValue)
+                    {
+                        _logger.LogInformation("[WEBHOOK] ✅ [WEBHOOK-{WebhookId}] Extracted bookingId from Description/SMS: {BookingId}", webhookId, bookingId);
+                    }
+                }
+                if (!bookingId.HasValue && !string.IsNullOrWhiteSpace(content) && !string.IsNullOrWhiteSpace(smsText))
+                {
+                    bookingId = ExtractBookingId($"{content} {smsText}");
+                    if (bookingId.HasValue)
+                    {
+                        _logger.LogInformation("[WEBHOOK] ✅ [WEBHOOK-{WebhookId}] Extracted bookingId from combined content+description: {BookingId}", webhookId, bookingId);
+                    }
+                }
+            }
             
             // Fallback: Nếu không extract được từ description, thử từ orderCode (chỉ khi orderCode nhỏ, có thể là ID cũ)
             if (!bookingId.HasValue && !restaurantOrderId.HasValue)
@@ -471,26 +498,21 @@ public class SimplePaymentController : ControllerBase
                 return StatusCode(201, new { success = true, message = "Đã thanh toán rồi", bookingId = bookingId.Value, webhookId });
             }
 
-            // Verify amount (optional - có thể bỏ qua nếu muốn đơn giản hơn)
+            // Ghi log số tiền — không chặn webhook nếu đã có BOOKING{id} (tiền đã vào tài khoản)
             var estimatedAmount = booking.EstimatedTotalAmount ?? 0;
             if (amount > 0 && estimatedAmount > 0)
             {
-                 // Cho phép sai số 10% hoặc chấp nhận nếu amount >= expected
                 var diff = Math.Abs(amount - estimatedAmount);
-                var maxDiff = estimatedAmount * 0.1m;
-                
-                // Chấp nhận nếu:
-                // 1. Amount >= estimatedAmount (thanh toán đủ hoặc nhiều hơn)
-                // 2. Hoặc sai số <= 10%
-                if (amount < estimatedAmount && diff > maxDiff)
+                if (amount < estimatedAmount && diff > estimatedAmount * 0.1m)
                 {
-                    _logger.LogWarning("[WEBHOOK] ⚠️ Amount mismatch: Expected={Expected}, Received={Received}", 
+                    _logger.LogWarning("[WEBHOOK] ⚠️ Amount mismatch (still processing): Expected={Expected}, Received={Received}", 
                         estimatedAmount, amount);
-                    return BadRequest(new { message = "Số tiền không khớp" });
                 }
-                
-                _logger.LogInformation("[WEBHOOK] ✅ Amount verified: Expected={Expected}, Received={Received}, Diff={Diff}", 
-                    estimatedAmount, amount, diff);
+                else
+                {
+                    _logger.LogInformation("[WEBHOOK] ✅ Amount verified: Expected={Expected}, Received={Received}", 
+                        estimatedAmount, amount);
+                }
             }
 
             // Update booking status using ProcessOnlinePaymentAsync
@@ -550,6 +572,22 @@ public class SimplePaymentController : ControllerBase
                 webhookId, bookingId.Value, booking.BookingCode);
             _logger.LogInformation("[WEBHOOK] ⏱️ [WEBHOOK-{WebhookId}] Processing time: {Duration}ms", webhookId, duration);
             _logger.LogInformation("═══════════════════════════════════════════════════════════");
+
+            try
+            {
+                await _hubContext.Clients.Group($"booking_{bookingId.Value}").SendAsync("BookingStatusChanged", new
+                {
+                    bookingId = bookingId.Value,
+                    status = "Paid",
+                    transactionId = transactionId,
+                    paidAt = DateTime.UtcNow
+                });
+                _logger.LogInformation("[WEBHOOK] 📡 [WEBHOOK-{WebhookId}] SignalR broadcast sent for booking {BookingId}", webhookId, bookingId.Value);
+            }
+            catch (Exception hubEx)
+            {
+                _logger.LogWarning(hubEx, "[WEBHOOK] ⚠️ [WEBHOOK-{WebhookId}] SignalR broadcast failed (polling still works)", webhookId);
+            }
 
             // SePay yêu cầu response có success: true và HTTP Status Code 201 (hoặc 200)
             // Dùng StatusCode(201) để đảm bảo SePay nhận được response thành công

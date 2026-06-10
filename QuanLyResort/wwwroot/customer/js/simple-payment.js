@@ -4,9 +4,9 @@
  */
 
 // Constants - Make them global so they can be used in other scripts
-window.BANK_CODE = 'MB';
-window.BANK_ACCOUNT = '0901329227';
-window.BANK_ACCOUNT_NAME = 'Resort Deluxe';
+window.BANK_CODE = 'VCB';
+window.BANK_ACCOUNT = '1035156080';
+window.BANK_ACCOUNT_NAME = 'Lê Hoàng Ninh';
 
 // Also define as const for local use
 const BANK_CODE = window.BANK_CODE;
@@ -292,8 +292,9 @@ async function openSimplePayment(bookingId) {
       document.body.classList.add('modal-open');
     }
 
-    // Start polling
+    // Start polling + SignalR realtime
     startSimplePolling(bookingId);
+    startBookingPaymentSignalR(bookingId);
 
     window.currentPaymentBookingId = bookingId;
     currentPaymentBookingId = bookingId;
@@ -481,20 +482,19 @@ async function updatePaymentModal(bookingId, bookingCode, amount) {
         console.log("[FRONTEND] " + '✅ [updatePaymentModal] Account Number: ' + result.accountNumber);
       }
     }
-    
-    if (result.accountName) {
-      const bankNameEl = document.getElementById('spBankName');
-      if (bankNameEl) {
-        bankNameEl.textContent = result.accountName;
-        console.log("[FRONTEND] " + '✅ [updatePaymentModal] Account Name: ' + result.accountName);
+
+    if (result.bankName) {
+      const bankCodeEl = document.getElementById('spBankCode');
+      if (bankCodeEl) {
+        bankCodeEl.textContent = result.bankName;
       }
     }
-    
-    if (result.bankName) {
-      const bankNameEl = document.getElementById('spBankName');
-      if (bankNameEl && !result.accountName) {
-        bankNameEl.textContent = result.bankName;
-        console.log("[FRONTEND] " + '✅ [updatePaymentModal] Bank Name: ' + result.bankName);
+
+    if (result.accountName) {
+      const holderEl = document.getElementById('spBankHolder') || document.getElementById('spBankName');
+      if (holderEl) {
+        holderEl.textContent = result.accountName;
+        console.log("[FRONTEND] " + '✅ [updatePaymentModal] Account Name: ' + result.accountName);
       }
     }
 
@@ -694,6 +694,11 @@ function startSimplePolling(bookingId) {
         
         // Show thank you message in modal
         showBookingPaymentThankYou(booking);
+
+        // Reload booking details page if available
+        if (typeof window.loadBooking === 'function') {
+          window.loadBooking();
+        }
         
         // Show toast notification
         console.log('[FRONTEND] 🎉 [SimplePolling] Showing toast notification...');
@@ -747,6 +752,7 @@ function stopSimplePolling() {
     clearInterval(paymentPollingInterval);
     paymentPollingInterval = null;
   }
+  stopBookingPaymentSignalR();
   window.currentPaymentBookingId = null;
   currentPaymentBookingId = null;
 }
@@ -1382,12 +1388,147 @@ function closeHotelPaymentModal() {
   }, 300);
 }
 
+let bookingPaymentConnection = null;
+
+/**
+ * Kết nối SignalR để nhận cập nhật Paid ngay khi webhook xử lý xong
+ */
+async function startBookingPaymentSignalR(bookingId) {
+  try {
+    if (typeof signalR === 'undefined') {
+      await new Promise((resolve, reject) => {
+        const existing = document.querySelector('script[data-signalr]');
+        if (existing) {
+          existing.addEventListener('load', resolve, { once: true });
+          existing.addEventListener('error', reject, { once: true });
+          return;
+        }
+        const script = document.createElement('script');
+        script.src = 'https://cdn.jsdelivr.net/npm/@microsoft/signalr@8.0.7/dist/browser/signalr.min.js';
+        script.dataset.signalr = '1';
+        script.onload = resolve;
+        script.onerror = reject;
+        document.head.appendChild(script);
+      });
+    }
+
+    const token = localStorage.getItem('token');
+    if (!token || typeof signalR === 'undefined') return;
+
+    if (bookingPaymentConnection) {
+      await bookingPaymentConnection.stop().catch(() => {});
+      bookingPaymentConnection = null;
+    }
+
+    bookingPaymentConnection = new signalR.HubConnectionBuilder()
+      .withUrl(`${location.origin}/ws/payment?access_token=${encodeURIComponent(token)}`)
+      .withAutomaticReconnect()
+      .build();
+
+    bookingPaymentConnection.on('BookingStatusChanged', async (data) => {
+      if (String(data.bookingId) !== String(bookingId)) return;
+      if (String(data.status).toLowerCase() !== 'paid') return;
+
+      console.log('[FRONTEND] 📡 [SignalR] Payment confirmed for booking', bookingId);
+      stopSimplePolling();
+
+      let booking = null;
+      try {
+        const resp = await fetch(`${location.origin}/api/bookings/${bookingId}?_=${Date.now()}`, {
+          headers: { 'Authorization': `Bearer ${token}` },
+          cache: 'no-store'
+        });
+        if (resp.ok) booking = await resp.json();
+      } catch (_) {}
+
+      showBookingPaymentThankYou(booking || { bookingId, status: 'Paid' });
+      if (typeof window.loadBooking === 'function') window.loadBooking();
+      showSimpleToast('✅ Thanh toán thành công!', 'success');
+    });
+
+    await bookingPaymentConnection.start();
+    await bookingPaymentConnection.invoke('JoinBookingGroup', parseInt(bookingId, 10));
+    console.log('[FRONTEND] 📡 [SignalR] Joined booking group', bookingId);
+  } catch (error) {
+    console.warn('[FRONTEND] ⚠️ [SignalR] Unavailable, polling only:', error);
+  }
+}
+
+function stopBookingPaymentSignalR() {
+  if (bookingPaymentConnection) {
+    bookingPaymentConnection.stop().catch(() => {});
+    bookingPaymentConnection = null;
+  }
+}
+
+/**
+ * Kiểm tra thanh toán ngay (khi webhook chậm hoặc user bấm thủ công)
+ */
+async function checkPaymentNow() {
+  const bookingId = window.currentPaymentBookingId;
+  if (!bookingId) {
+    showSimpleToast('Không tìm thấy mã đặt phòng', 'warning');
+    return;
+  }
+
+  const btn = document.getElementById('spCheckPaymentBtn');
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Đang kiểm tra...';
+  }
+
+  try {
+    const token = localStorage.getItem('token');
+    if (!token) {
+      showSimpleToast('Vui lòng đăng nhập lại', 'warning');
+      return;
+    }
+
+    const response = await fetch(`${location.origin}/api/bookings/${bookingId}?_=${Date.now()}`, {
+      headers: { 'Authorization': `Bearer ${token}` },
+      cache: 'no-store'
+    });
+
+    if (!response.ok) {
+      showSimpleToast('Không thể kiểm tra trạng thái', 'danger');
+      return;
+    }
+
+    const booking = await response.json();
+    const status = String(booking.status || '').trim().toLowerCase();
+
+    if (status === 'paid') {
+      stopSimplePolling();
+      showBookingPaymentThankYou(booking);
+      if (typeof window.loadBooking === 'function') {
+        window.loadBooking();
+      }
+      showSimpleToast('✅ Thanh toán thành công!', 'success');
+    } else {
+      const isLocal = location.hostname === 'localhost' || location.hostname === '127.0.0.1';
+      const hint = isLocal
+        ? ' Chưa nhận webhook (localhost không nhận được SePay). Hãy test trên Railway hoặc cấu hình webhook.'
+        : ' Web chưa nhận xác nhận — đợi 1–3 phút hoặc kiểm tra SePay webhook.';
+      showSimpleToast('Chưa thấy thanh toán.' + hint, 'warning');
+    }
+  } catch (error) {
+    console.error('[FRONTEND] checkPaymentNow error:', error);
+    showSimpleToast('Lỗi kiểm tra thanh toán', 'danger');
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = 'Đã chuyển khoản — kiểm tra ngay';
+    }
+  }
+}
+
 // Make functions globally available
 window.showHotelPaymentConfirmation = showHotelPaymentConfirmation;
 window.confirmHotelPayment = confirmHotelPayment;
 window.closeHotelPaymentModal = closeHotelPaymentModal;
 window.closeSimplePaymentModal = closeSimplePaymentModal;
 window.openSimplePayment = openSimplePayment;
+window.checkPaymentNow = checkPaymentNow;
 
 // Stop polling when modal is closed
 document.addEventListener('DOMContentLoaded', () => {
